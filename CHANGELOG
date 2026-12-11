@@ -1,6 +1,16 @@
 django-plans changelog
 ======================
 
+2.11.1 (2026-12-11)
+-------------------
+
+* **Fix**: refunding stacked orders oldest-first now rewinds every order.
+  ``_shift_orders_stacked_after`` moved the later orders' plan window but
+  not their ``userplan_expire_before`` snapshot, so every refund after the
+  first took back 0 days. The snapshot now moves with the window. Rows
+  already shifted by an earlier refund are not rewritten.
+  (`#275 <https://github.com/django-getpaid/django-plans/pull/275>`_)
+
 2.11.0 (2026-11-24)
 -------------------
 
