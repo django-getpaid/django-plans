@@ -1876,6 +1876,43 @@ class OrderTestCase(TestCase):
             timedelta(days=30),
         )
 
+    def test_return_order_fifo_after_mid_chain_shift_rewinds_both(self):
+        """Refunding oldest-to-newest must take back every order's days.
+        After the shift, the later order's ``userplan_expire_before``
+        snapshot has to slide with its window, otherwise its own refund
+        computes ``until - expire_before == 0`` and the user keeps the paid
+        days."""
+        u = User.objects.get(username="test1")
+        plan_pricing = PlanPricing.objects.get(plan=u.userplan.plan, pricing__period=30)
+        previous_expire = localdate() + timedelta(days=10)
+        u.userplan.expire = previous_expire
+        u.userplan.active = True
+        u.userplan.save()
+
+        order_first = Order.objects.create(
+            user=u,
+            pricing=plan_pricing.pricing,
+            amount=100,
+            plan=plan_pricing.plan,
+            status=Order.STATUS.NEW,
+        )
+        order_first.complete_order()
+        order_then = Order.objects.create(
+            user=u,
+            pricing=plan_pricing.pricing,
+            amount=100,
+            plan=plan_pricing.plan,
+            status=Order.STATUS.NEW,
+        )
+        order_then.complete_order()
+
+        order_first.return_order()
+        order_then.refresh_from_db()
+        order_then.return_order()
+
+        u.userplan.refresh_from_db()
+        self.assertEqual(u.userplan.expire, previous_expire)
+
     def test_return_order_mid_chain_shifts_by_fresh_start_delta(self):
         """The shift uses the actual rewound delta, not pricing.period:
         a fresh-start order that extended out of an expired state removed
