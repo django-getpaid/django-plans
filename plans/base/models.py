@@ -596,9 +596,13 @@ class AbstractUserPlan(BaseMixin, models.Model):
         for later_order in later_orders:
             later_order.plan_extended_from -= delta
             later_order.plan_extended_until -= delta
-            later_order.save(
-                update_fields=["plan_extended_from", "plan_extended_until"]
-            )
+            update_fields = ["plan_extended_from", "plan_extended_until"]
+            # reduce_account rewinds by until - expire_before; shifting only
+            # the window would make the later order's own refund rewind less.
+            if later_order.userplan_expire_before is not None:
+                later_order.userplan_expire_before -= delta
+                update_fields.append("userplan_expire_before")
+            later_order.save(update_fields=update_fields)
 
     def reduce_account(self, pricing, order=None):
         """
