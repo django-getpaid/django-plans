@@ -1389,20 +1389,16 @@ class AbstractOrder(BaseMixin, models.Model):
         takes back the persisted plan and pricing; completion extends by
         the caller's.
         """
-        related = {
-            field: getattr(self, field.name)
-            for field in map(self._meta.get_field, fields)
-            if field.is_relation and field.is_cached(self)
-        }
+        user_field = self._meta.get_field("user")
+        user = self.user if user_field.is_cached(self) else None
         self.refresh_from_db(
             fields=list(fields),
             from_queryset=AbstractOrder.get_concrete_model()._base_manager.select_for_update(),
         )
-        # refresh_from_db drops cached relations; keep the caller's objects
-        # (e.g. the user whose userplan the refund updates) where unchanged.
-        for field, obj in related.items():
-            if obj is not None and obj.pk == getattr(self, field.attname):
-                field.set_cached_value(self, obj)
+        # refresh_from_db drops cached relations; keep the caller's user, whose
+        # userplan the refund updates, unless the order now belongs to another.
+        if user is not None and user.pk == self.user_id:
+            user_field.set_cached_value(self, user)
 
     @transaction.atomic()
     def return_order(self):
@@ -1414,7 +1410,7 @@ class AbstractOrder(BaseMixin, models.Model):
         # each other's rows under the UserPlan lock. The order lock also
         # serializes refunds of a non-extending order, which reduces no
         # UserPlan, since cancel_invoice's check alone is racy.
-        locked_user_id = self.user_id
+        locked_user_id = self._meta.get_field("user").to_python(self.user_id)
         AbstractUserPlan.get_concrete_model().objects.select_for_update().filter(
             user_id=locked_user_id
         ).first()
