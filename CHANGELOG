@@ -4,6 +4,14 @@ django-plans changelog
 Unreleased
 ----------
 
+* **Security**: admin actions now need a permission beyond viewing the list.
+  Every staff user who could see the orders, invoices, user plans or plans
+  could complete or return orders, issue invoices and credit notes, trigger
+  an automatic renewal charge or copy a plan. Completing and returning
+  orders, cancelling invoices, partial credit notes and the autorenewal need
+  the change permission of their model; "Make invoices for orders" needs
+  ``add_invoice`` and "Make a plan copy" needs ``add_plan``. Superusers are
+  unaffected; staff accounts that run these actions need the permission.
 * **Fix**: refunding an order that restarted a lapsed plan while something
   later extends past it now takes back only its own period. It rewound
   ``plan_extended_until - userplan_expire_before``, so the lapsed days came
