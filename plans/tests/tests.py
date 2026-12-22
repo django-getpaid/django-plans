@@ -1985,6 +1985,34 @@ class OrderTestCase(TestCase):
         self.assertEqual(second_payment.plan_extended_from, localdate())
         self.assertEqual(second_payment.plan_extended_until, u.userplan.expire)
 
+    def test_return_order_fresh_start_paid_twice_refunded_both_restores_lapse(self):
+        u = User.objects.get(username="test1")
+        plan_pricing = PlanPricing.objects.get(plan=u.userplan.plan, pricing__period=30)
+        lapsed = localdate() - timedelta(days=24)
+        u.userplan.expire = lapsed
+        u.userplan.active = False
+        u.userplan.save()
+        first_payment, second_payment = [
+            Order.objects.create(
+                user=u,
+                pricing=plan_pricing.pricing,
+                amount=100,
+                plan=plan_pricing.plan,
+                status=Order.STATUS.NEW,
+            )
+            for _ in range(2)
+        ]
+        first_payment.complete_order()
+        second_payment.complete_order()
+
+        first_payment.return_order()
+        second_payment.refresh_from_db()
+        second_payment.return_order()
+
+        u.userplan.refresh_from_db()
+        self.assertEqual(u.userplan.expire, lapsed)
+        self.assertFalse(u.userplan.active)
+
     def test_return_order_last_order_leaves_earlier_windows_alone(self):
         """Refunding the newest order must not touch earlier orders'
         windows - only orders stacked *after* the returned one shift."""
