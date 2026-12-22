@@ -4,7 +4,7 @@ from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
 from django.utils.timezone import localdate
 
-from plans.models import Order, PlanPricing
+from plans.models import Order, PlanPricing, Pricing
 from plans.signals import order_completed
 
 User = get_user_model()
@@ -157,6 +157,32 @@ class OrderExtendsAccountTests(TestCase):
 
         order.refresh_from_db()
         self.assertEqual(order.status, Order.STATUS.RETURNED)
+        self.user_plan.refresh_from_db()
+        self.assertEqual(self.user_plan.expire, localdate() + timedelta(days=10))
+
+    def test_order_created_with_string_user_id_returns(self):
+        order = Order.objects.create(
+            user_id=str(self.user_plan.user_id),
+            plan=self.plan_pricing.plan,
+            pricing=self.plan_pricing.pricing,
+            amount=100,
+        )
+        order.complete_order()
+
+        order.return_order()
+
+        self.assertEqual(order.status, Order.STATUS.RETURNED)
+
+    def test_stale_instance_refunds_by_the_persisted_pricing_period(self):
+        order = self.create_order("")
+        stale = Order.objects.select_related("pricing").get(pk=order.pk)
+        Pricing.objects.filter(pk=order.pricing_id).update(period=35)
+        Order.objects.get(pk=order.pk).complete_order()
+        stale.complete_order()
+
+        stale.return_order()
+
+        self.assertEqual(stale.status, Order.STATUS.RETURNED)
         self.user_plan.refresh_from_db()
         self.assertEqual(self.user_plan.expire, localdate() + timedelta(days=10))
 
