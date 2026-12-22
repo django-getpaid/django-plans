@@ -1696,10 +1696,10 @@ class OrderTestCase(TestCase):
 
     def test_return_order_fifo_fresh_start_with_newer_continuation(self):
         """Refund the older fresh-start order while a newer continuation
-        order is still in effect. Expire must rewind by the full
-        extension delta of the older order, but ``active`` must be
-        derived from the resulting (still-future) expire instead of the
-        order's snapshot ``active_before=False``."""
+        order is still in effect. Expire must rewind by the older order's
+        window only (the lapsed days before it were never paid for), and
+        ``active`` must be derived from the resulting (still-future)
+        expire instead of the order's snapshot ``active_before=False``."""
         u = User.objects.get(username="test1")
         plan_pricing = PlanPricing.objects.get(plan=u.userplan.plan, pricing__period=30)
         previous_expire = localdate() - timedelta(days=13)
@@ -1731,10 +1731,9 @@ class OrderTestCase(TestCase):
         order_fresh_start.return_order()
 
         u.userplan.refresh_from_db()
-        # Older order added (today+30 - (today-13)) = 43 days. After
-        # refund, only ``order_continuation``'s 30 days remain on top of
-        # the original ``today-13`` baseline -> ``today+17``.
-        self.assertEqual(u.userplan.expire, localdate() + timedelta(days=17))
+        # Without the older order, ``order_continuation`` would have
+        # started today: its 30 days remain -> ``today+30``.
+        self.assertEqual(u.userplan.expire, localdate() + timedelta(days=30))
         # Order_continuation still extends past today, so user stays
         # active even though the refunded order's snapshot said False.
         self.assertTrue(u.userplan.active)
@@ -1913,11 +1912,10 @@ class OrderTestCase(TestCase):
         u.userplan.refresh_from_db()
         self.assertEqual(u.userplan.expire, previous_expire)
 
-    def test_return_order_mid_chain_shifts_by_fresh_start_delta(self):
-        """The shift uses the actual rewound delta, not pricing.period:
-        a fresh-start order that extended out of an expired state removed
-        more than pricing.period days, and the later order must slide by
-        exactly that amount."""
+    def test_return_order_mid_chain_shifts_fresh_start_by_its_window(self):
+        """A fresh-start order that extended out of an expired state, with
+        a later order stacked on it, removes only its own window: the later
+        order slides back by pricing.period, not by the lapsed days too."""
         u = User.objects.get(username="test1")
         plan_pricing = PlanPricing.objects.get(plan=u.userplan.plan, pricing__period=30)
         previous_expire = localdate() - timedelta(days=13)
@@ -1945,15 +1943,47 @@ class OrderTestCase(TestCase):
 
         order_fresh_start.return_order()
 
-        # The fresh start added 43 days (today+30 minus today-13); the
-        # continuation order slides back by the same 43.
         order_continuation.refresh_from_db()
         self.assertEqual(
             order_continuation.plan_extended_until,
-            continuation_until - timedelta(days=43),
+            continuation_until - timedelta(days=30),
         )
         u.userplan.refresh_from_db()
         self.assertEqual(u.userplan.expire, order_continuation.plan_extended_until)
+
+    def test_return_order_fresh_start_paid_twice_keeps_the_other_payment(self):
+        """Paying twice for a lapsed plan and refunding the first payment
+        must leave exactly the second payment's period.
+
+        BlenderKit payment 700602: plan lapsed 24 days earlier, two orders
+        completed the same day; refunding the first one rewound expire by
+        until - expire_before (55 days) instead of its 31-day window, which
+        left the second payment 7 of its 31 days."""
+        u = User.objects.get(username="test1")
+        plan_pricing = PlanPricing.objects.get(plan=u.userplan.plan, pricing__period=30)
+        u.userplan.expire = localdate() - timedelta(days=24)
+        u.userplan.active = False
+        u.userplan.save()
+        first_payment, second_payment = [
+            Order.objects.create(
+                user=u,
+                pricing=plan_pricing.pricing,
+                amount=100,
+                plan=plan_pricing.plan,
+                status=Order.STATUS.NEW,
+            )
+            for _ in range(2)
+        ]
+        first_payment.complete_order()
+        second_payment.complete_order()
+
+        first_payment.return_order()
+
+        u.userplan.refresh_from_db()
+        self.assertEqual(u.userplan.expire, localdate() + timedelta(days=30))
+        second_payment.refresh_from_db()
+        self.assertEqual(second_payment.plan_extended_from, localdate())
+        self.assertEqual(second_payment.plan_extended_until, u.userplan.expire)
 
     def test_return_order_last_order_leaves_earlier_windows_alone(self):
         """Refunding the newest order must not touch earlier orders'
@@ -1992,12 +2022,11 @@ class OrderTestCase(TestCase):
         self.assertEqual(u.userplan.expire, order_first.plan_extended_until)
 
     def test_return_order_corrupt_snapshot_never_shifts_later_orders_forward(self):
-        """A corrupt snapshot can make the rewind delta non-positive: here
-        ``userplan_expire_before`` was recorded *after* the order's own
-        ``plan_extended_until``, so the standard rewind computes negative
-        extension_days and expire grows on refund. Applying that delta to
-        later orders would shift their windows forward into days that were
-        never bought - the shift must be skipped instead."""
+        """A corrupt snapshot (``userplan_expire_before`` recorded *after*
+        the order's own ``plan_extended_until``) must not shift later
+        orders forward into days that were never bought. With a later order
+        stacked on it the refund rewinds by pricing.period, so the snapshot
+        is not used and the later order slides back by that."""
         u = User.objects.get(username="test1")
         plan_pricing = PlanPricing.objects.get(plan=u.userplan.plan, pricing__period=30)
         u.userplan.expire = localdate() + timedelta(days=10)
@@ -2033,8 +2062,12 @@ class OrderTestCase(TestCase):
         order_first.return_order()
 
         order_then.refresh_from_db()
-        self.assertEqual(order_then.plan_extended_from, order_then_from)
-        self.assertEqual(order_then.plan_extended_until, order_then_until)
+        self.assertEqual(
+            order_then.plan_extended_from, order_then_from - timedelta(days=30)
+        )
+        self.assertEqual(
+            order_then.plan_extended_until, order_then_until - timedelta(days=30)
+        )
 
     def test_return_order_isolated_none_before_restores_none(self):
         """Single order extending out of expire=None: refund must

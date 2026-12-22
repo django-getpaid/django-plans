@@ -621,6 +621,11 @@ class AbstractUserPlan(BaseMixin, models.Model):
             ``plan`` is also restored so a refunded first purchase doesn't
             leave the user on a paid plan with ``expire=None``.
 
+            With a later order stacked on the returned one, ``expire`` is
+            rewound by ``pricing.period`` only: lapsed days before the
+            returned order were never paid for, and taking them too would
+            cut into the later order's own period.
+
             Completed orders stacked after the returned one get their
             ``plan_extended_from``/``plan_extended_until`` shifted back by
             the same delta the refund removed from ``expire``, so their
@@ -669,14 +674,22 @@ class AbstractUserPlan(BaseMixin, models.Model):
                     if order.userplan_plan_before_id is not None:
                         self.plan = order.userplan_plan_before
             elif order.plan_extended_until is not None and self.expire is not None:
-                # Standard snapshot path: rewind by the actual extension
-                # delta. Equals pricing.period for continuation orders,
-                # is larger for fresh-start orders that extended out of
-                # an expired (but non-None) state.
-                extension_days = (
-                    order.plan_extended_until - order.userplan_expire_before
-                ).days
-                self.expire = self.expire - timedelta(days=extension_days)
+                if self.expire > order.plan_extended_until:
+                    # A later order is stacked on this one. The days between
+                    # an expired expire_before and plan_extended_from were
+                    # never paid for; rewinding them too would take them
+                    # from the later order, which would have started on
+                    # its own completion day without this one.
+                    self.expire = self.expire - timedelta(days=pricing.period)
+                else:
+                    # Standard snapshot path: rewind by the actual extension
+                    # delta. Equals pricing.period for continuation orders,
+                    # is larger for fresh-start orders that extended out of
+                    # an expired (but non-None) state.
+                    extension_days = (
+                        order.plan_extended_until - order.userplan_expire_before
+                    ).days
+                    self.expire = self.expire - timedelta(days=extension_days)
             else:
                 # plan_extended_until missing or current expire missing -
                 # nothing safe to compute, fall back to legacy subtraction.
