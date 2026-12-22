@@ -1,6 +1,17 @@
 django-plans changelog
 ======================
 
+Unreleased
+----------
+
+* **Fix**: ``autorenew_account`` no longer charges an account that renewed
+  or was disarmed after the run selected it. The run loads every due account
+  first and, with ``throttle_seconds``, charges them one per second; the
+  claim only compared ``last_renewal_attempt``, so a member who paid by hand
+  or whose held payment cleared meanwhile was charged a second period. The
+  claim now also requires the selected ``expire``, ``token_verified`` and a
+  task-triggered renewal, and the throttle sleeps before the claim.
+
 2.12.0 (2026-12-23)
 -------------------
 
