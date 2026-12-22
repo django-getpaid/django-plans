@@ -3,7 +3,7 @@ from decimal import Decimal
 
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils.timezone import make_aware
 from model_bakery import baker
 
@@ -121,6 +121,38 @@ class ReturnOrderGuardsTests(InvoiceOrderGuardsTestCase):
         )
         self.assertTrue(Invoice.credit_notes.filter(credit_note_for=invoice).exists())
 
+    @override_settings(
+        PLANS_ORDER_EXTENDS_ACCOUNT="plans.tests.test_order_extends_account.never_extends"
+    )
+    def test_order_returned_meanwhile_is_not_cancelled_twice(self):
+        order = self._order(
+            status=Order.STATUS.COMPLETED,
+            plan_extended_from=None,
+            plan_extended_until=None,
+        )
+        invoice = Invoice.create(order, Invoice.INVOICE_TYPES.INVOICE)
+        stale = Order.objects.get(pk=order.pk)
+        order.return_order()
+
+        stale.return_order()
+
+        self.assertEqual(
+            Invoice.credit_notes.filter(credit_note_for=invoice).count(), 1
+        )
+
+    @override_settings(
+        PLANS_ORDER_EXTENDS_ACCOUNT="plans.tests.test_order_extends_account.never_extends"
+    )
+    def test_partly_recorded_extension_is_not_returned(self):
+        order = self._order(
+            status=Order.STATUS.COMPLETED,
+            plan_extended_from=date(2024, 1, 15),
+            plan_extended_until=None,
+        )
+
+        with self.assertRaisesMessage(ValueError, "Invalid order state"):
+            order.return_order()
+
     def test_new_order_cannot_be_returned(self):
         order = self._order(status=Order.STATUS.NEW, completed=None)
 
@@ -131,3 +163,16 @@ class ReturnOrderGuardsTests(InvoiceOrderGuardsTestCase):
 
         order.refresh_from_db()
         self.assertEqual(order.status, Order.STATUS.NEW)
+
+    def test_stale_completed_instance_of_cancelled_order_is_not_returned(self):
+        order = self._order(status=Order.STATUS.COMPLETED)
+        invoice = Invoice.create(order, Invoice.INVOICE_TYPES.INVOICE)
+        Order.objects.filter(pk=order.pk).update(status=Order.STATUS.CANCELED)
+
+        with self.assertRaisesMessage(
+            ValueError, "Cannot return order with status other than COMPLETED"
+        ):
+            order.return_order()
+
+        self.assertEqual(Order.objects.get(pk=order.pk).status, Order.STATUS.CANCELED)
+        self.assertFalse(Invoice.credit_notes.filter(credit_note_for=invoice).exists())

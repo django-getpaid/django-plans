@@ -244,6 +244,38 @@ Default: ``'plans.plan_change.StandardPlanChangePolicy'``
 
 A full python to path that should be used as plan change policy.
 
+``PLANS_ORDER_EXTENDS_ACCOUNT``
+-------------------------------
+
+**Optional**
+
+Default: ``None`` (every order extends its user's plan)
+
+A full python path to a callable that takes an order and returns whether
+completing it extends the order user's plan. Return ``False`` for orders the
+buyer pays for but does not use, e.g. gift codes; ``complete_order`` then marks
+the order completed and sends ``order_completed`` without changing the
+UserPlan, and ``return_order`` leaves the UserPlan as it is.
+
+``return_order`` takes back what the completion stored on the order
+(``plan_extended_until`` and the UserPlan snapshot), so an order that extended
+the plan is reduced on refund even if the callable answers ``False`` by then.
+Only an order with nothing stored is decided by asking the callable again: if
+it now says an order with a pricing extends, ``return_order`` raises
+``ValueError`` and changes nothing (a plan-change order without pricing is
+returned without touching the UserPlan). A completed order shows the validity
+dates it stored, none for an order that did not extend.
+
+The callable gets the instance being completed, with the caller's unsaved
+changes. Under the order lock, ``complete_order`` re-reads only ``status`` and
+``completed`` from the database; ``return_order`` (and ``complete_order`` of an
+order completed meanwhile) also re-reads ``plan``, ``pricing`` and the stored
+extension.
+
+Example::
+
+    PLANS_ORDER_EXTENDS_ACCOUNT = "gifts.orders.extends_account"
+
 ``PLANS_DEFAULT_GRACE_PERIOD``
 ------------------------------
 
