@@ -584,20 +584,7 @@ class AbstractUserPlan(BaseMixin, models.Model):
         delta = expire_before_reduction - self.expire
         if delta <= timedelta(0):
             return
-        later_orders = self._orders_after(order)
-        for later_order in later_orders:
-            later_order.plan_extended_from -= delta
-            later_order.plan_extended_until -= delta
-            update_fields = ["plan_extended_from", "plan_extended_until"]
-            # reduce_account rewinds by until - expire_before; shifting only
-            # the window would make the later order's own refund rewind less.
-            if later_order.userplan_expire_before is not None:
-                later_order.userplan_expire_before -= delta
-                update_fields.append("userplan_expire_before")
-            later_order.save(update_fields=update_fields)
-
-    def _orders_after(self, order):
-        return (
+        later_orders = (
             order.__class__.objects.filter(
                 user=self.user,
                 status=order.STATUS.COMPLETED,
@@ -606,25 +593,29 @@ class AbstractUserPlan(BaseMixin, models.Model):
             .exclude(pk=order.pk)
             .exclude(plan_extended_until=None)
         )
-
-    def _next_order_after(self, order):
-        return (
-            self._orders_after(order)
-            .order_by("plan_extended_from", "completed")
-            .first()
-        )
-
-    def _hand_over_expire_before(self, order, next_order):
-        """The next order takes over the returned order's snapshot: without
-        it, it would have found the plan as the returned one did, so its own
-        refund must restore that. Skipped when the snapshot is later than
-        its (shifted) start."""
-        if next_order is None or order.userplan_expire_before is None:
-            return
-        next_order.refresh_from_db(fields=["plan_extended_from"])
-        if next_order.plan_extended_from >= order.userplan_expire_before:
-            next_order.userplan_expire_before = order.userplan_expire_before
-            next_order.save(update_fields=["userplan_expire_before"])
+        for later_order in later_orders:
+            # It built on the returned order: without it, it would have found
+            # the plan as the returned order did, and its own refund must
+            # restore that (a lapsed date the delta may not reach back to).
+            built_on_returned = (
+                later_order.userplan_expire_before == order.plan_extended_until
+                and order.userplan_expire_before is not None
+            )
+            later_order.plan_extended_from -= delta
+            later_order.plan_extended_until -= delta
+            update_fields = ["plan_extended_from", "plan_extended_until"]
+            if (
+                built_on_returned
+                and order.userplan_expire_before <= later_order.plan_extended_from
+            ):
+                later_order.userplan_expire_before = order.userplan_expire_before
+                update_fields.append("userplan_expire_before")
+            # reduce_account rewinds by until - expire_before; shifting only
+            # the window would make the later order's own refund rewind less.
+            elif later_order.userplan_expire_before is not None:
+                later_order.userplan_expire_before -= delta
+                update_fields.append("userplan_expire_before")
+            later_order.save(update_fields=update_fields)
 
     def reduce_account(self, pricing, order=None):
         """
@@ -643,12 +634,10 @@ class AbstractUserPlan(BaseMixin, models.Model):
             ``plan`` is also restored so a refunded first purchase doesn't
             leave the user on a paid plan with ``expire=None``.
 
-            With a later completed order, ``expire`` is rewound by how far
-            the next order would start earlier without the returned one: at
-            the returned order's ``userplan_expire_before``, or on its own
-            completion day if that had lapsed. Lapsed days before the
-            returned order and days another order paid for are not taken.
-            The next order then takes over the returned order's
+            When something later extends past the returned order,
+            ``expire`` is rewound by ``pricing.period`` only: lapsed days
+            before the returned order were never paid for. A later order
+            that built on the returned one takes over its
             ``userplan_expire_before``.
 
             Completed orders stacked after the returned one get their
@@ -667,11 +656,6 @@ class AbstractUserPlan(BaseMixin, models.Model):
             return
         expire_before_reduction = self.expire
         if order is not None and order.userplan_active_before is not None:
-            next_order = (
-                None
-                if order.plan_extended_until is None
-                else self._next_order_after(order)
-            )
             # Snapshot path: rewind by the actual extension delta so the
             # refund is symmetric with what extend_account did, even when
             # the plan was expired (or had expire=None) at completion time.
@@ -704,7 +688,13 @@ class AbstractUserPlan(BaseMixin, models.Model):
                     if order.userplan_plan_before_id is not None:
                         self.plan = order.userplan_plan_before
             elif order.plan_extended_until is not None and self.expire is not None:
-                if next_order is None:
+                if self.expire > order.plan_extended_until:
+                    # Something later extends past this order. Take back
+                    # only its own window: lapsed days before it were never
+                    # paid for, and taking them too would cut into the later
+                    # extension.
+                    extension_days = pricing.period
+                else:
                     # Standard snapshot path: rewind by the actual extension
                     # delta. Equals pricing.period for continuation orders,
                     # is larger for fresh-start orders that extended out of
@@ -712,18 +702,6 @@ class AbstractUserPlan(BaseMixin, models.Model):
                     extension_days = (
                         order.plan_extended_until - order.userplan_expire_before
                     ).days
-                else:
-                    # Without the returned order the next one would have
-                    # started at the returned order's expire_before, or on
-                    # its own completion day if that had lapsed. Lapsed days
-                    # before the returned order were never paid for, and an
-                    # order bought after it lapsed did not build on it.
-                    restart = max(
-                        order.userplan_expire_before, localdate(next_order.completed)
-                    )
-                    extension_days = max(
-                        (next_order.plan_extended_from - restart).days, 0
-                    )
                 self.expire = self.expire - timedelta(days=extension_days)
             else:
                 # plan_extended_until missing or current expire missing -
@@ -743,7 +721,6 @@ class AbstractUserPlan(BaseMixin, models.Model):
                 self.active = self.expire >= localdate()
             self.save()
             self._shift_orders_stacked_after(order, expire_before_reduction)
-            self._hand_over_expire_before(order, next_order)
             return
         self.expire = self.get_plan_reduced_until(pricing)
         self.save()

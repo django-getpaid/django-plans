@@ -4,18 +4,15 @@ django-plans changelog
 Unreleased
 ----------
 
-* **Fix**: refunding an order with a later completed order behind it takes
-  back only what the later order gains by starting earlier: from the
-  refunded order's ``userplan_expire_before``, or its own completion day if
-  the plan had lapsed by then. It rewound ``plan_extended_until -
-  userplan_expire_before``, so lapsed days came out of the later order (two
-  payments for a plan lapsed 24 days: refunding the first one left the
-  second 7 of its 31 days), and a later order bought after a lapse, or on
-  another plan, lost days it paid for. The next order inherits the refunded
-  order's ``userplan_expire_before``, so refunding it too restores the
-  original date; ``return_order`` reloads the order's window and snapshot
-  under the lock, so the admin action refunding several orders sees the
-  shifts of the earlier ones.
+* **Fix**: refunding an order that restarted a lapsed plan while something
+  later extends past it now takes back only its own period. It rewound
+  ``plan_extended_until - userplan_expire_before``, so the lapsed days came
+  out of the later order (two payments for a plan lapsed 24 days: refunding
+  the first one left the second 7 of its 31 days). A later order that built
+  on the refunded one takes over its ``userplan_expire_before``, so
+  refunding it too restores the original date; ``return_order`` reloads the
+  order's window and snapshot under the lock, so the admin action refunding
+  several orders sees the shifts of the earlier ones.
 
 2.11.1 (2026-12-11)
 -------------------
