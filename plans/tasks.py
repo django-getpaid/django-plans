@@ -34,9 +34,19 @@ def _claim_renewal_attempt(recurring):
     still holds the value this run selected. A single conditional UPDATE is
     atomic on every backend, so exactly one run wins; the loser skips the
     account without touching the payment provider.
+
+    The claim also requires the account to still be what the run selected: a
+    throttled run charges its accounts one by one long after it loaded them,
+    and a member who renewed meanwhile (paid by hand, a held payment cleared)
+    or whose renewal was disarmed must not be charged from that selection.
     """
     model = type(recurring)
-    unchanged = model.objects.filter(pk=recurring.pk)
+    unchanged = model.objects.filter(
+        pk=recurring.pk,
+        renewal_triggered_by=AbstractRecurringUserPlan.RENEWAL_TRIGGERED_BY.TASK,
+        token_verified=True,
+        user_plan__expire=recurring.user_plan.expire,
+    )
     if recurring.last_renewal_attempt is None:
         unchanged = unchanged.filter(last_renewal_attempt__isnull=True)
     else:
@@ -155,16 +165,21 @@ def autorenew_account(
         return accounts_for_renewal
 
     renewed_accounts = []
+    # Throttle before the claim, so it re-checks the account right before the
+    # charge; a skipped account sent nothing, so the next one doesn't wait.
+    throttle = bool(throttle_seconds)
     for user in accounts_for_renewal:
+        if throttle:
+            time.sleep(throttle_seconds)
+        throttle = bool(throttle_seconds)
         if hasattr(user, "userplan") and hasattr(user.userplan, "recurring"):
             if not _claim_renewal_attempt(user.userplan.recurring):
                 logger.info(
                     f"Renewal of user {user.pk} already claimed by a concurrent "
-                    "run, skipping"
+                    "run or no longer due, skipping"
                 )
+                throttle = False
                 continue
-        if throttle_seconds:
-            time.sleep(throttle_seconds)
         if catch_exceptions:
             try:
                 account_automatic_renewal.send(sender=None, user=user)
