@@ -3,7 +3,7 @@ from uuid import uuid4
 
 import django
 from django.contrib import admin, messages
-from django.contrib.auth import get_user_model
+from django.contrib.auth import get_permission_codename, get_user_model
 from django.db import models
 from django.template.response import TemplateResponse
 from django.urls import reverse
@@ -87,6 +87,7 @@ def _copy_slug(slug):
     return slug[: max_length - len(suffix)] + suffix
 
 
+@admin.action(description=_("Make a plan copy"), permissions=["add"])
 def copy_plan(modeladmin, request, queryset):
     """
     Admin command for duplicating plans preserving quotas and pricings.
@@ -109,9 +110,6 @@ def copy_plan(modeladmin, request, queryset):
             quota.id = None
             quota.plan = plan_copy
             quota.save(force_insert=True)
-
-
-copy_plan.short_description = _("Make a plan copy")
 
 
 class PricingAdmin(admin.ModelAdmin):
@@ -166,22 +164,19 @@ class BillingInfoAdmin(UserLinkMixin, admin.ModelAdmin):
     exclude = ("user",)
 
 
+@admin.action(description=_("Make selected orders completed"), permissions=["change"])
 def make_order_completed(modeladmin, request, queryset):
     for order in queryset:
         order.complete_order()
 
 
-make_order_completed.short_description = _("Make selected orders completed")
-
-
+@admin.action(description=_("Make selected orders returned"), permissions=["change"])
 def make_order_returned(modeladmin, request, queryset):
     for order in queryset:
         order.return_order()
 
 
-make_order_returned.short_description = _("Make selected orders returned")
-
-
+@admin.action(description=_("Make invoices for orders"), permissions=["add_invoice"])
 def make_order_invoice(modeladmin, request, queryset):
     for order in queryset:
         if (
@@ -198,9 +193,6 @@ def make_order_invoice(modeladmin, request, queryset):
                 )
                 continue
             Invoice.create(order, Invoice.INVOICE_TYPES["INVOICE"])
-
-
-make_order_invoice.short_description = _("Make invoices for orders")
 
 
 class InvoiceInline(admin.TabularInline):
@@ -235,6 +227,11 @@ class OrderAdmin(admin.ModelAdmin):
     actions = [make_order_completed, make_order_returned, make_order_invoice]
     inlines = (InvoiceInline,)
 
+    def has_add_invoice_permission(self, request):
+        opts = Invoice._meta
+        codename = get_permission_codename("add", opts)
+        return request.user.has_perm(f"{opts.app_label}.{codename}")
+
     @admin.display(description=_("total"))
     def total(self, obj):
         if obj.amount is None:
@@ -248,6 +245,7 @@ class OrderAdmin(admin.ModelAdmin):
         return obj.tax_total()
 
 
+@admin.action(description=_("Cancel and issue credit note"), permissions=["change"])
 def cancel_selected_invoices(modeladmin, request, queryset):
     for invoice in queryset:
         try:
@@ -261,9 +259,7 @@ def cancel_selected_invoices(modeladmin, request, queryset):
             )
 
 
-cancel_selected_invoices.short_description = _("Cancel and issue credit note")
-
-
+@admin.action(description=_("Create partial credit note"), permissions=["change"])
 def create_partial_credit_note(modeladmin, request, queryset):
     """Create partial credit notes with custom amounts"""
     if queryset.count() != 1:
@@ -317,9 +313,6 @@ def create_partial_credit_note(modeladmin, request, queryset):
     return TemplateResponse(
         request, "admin/plans/invoice/partial_credit_note_form.html", context
     )
-
-
-create_partial_credit_note.short_description = _("Create partial credit note")
 
 
 class InvoiceAdmin(admin.ModelAdmin):
@@ -447,6 +440,7 @@ class RecurringPlanInline(admin.StackedInline):
     extra = 0
 
 
+@admin.action(description=_("Autorenew plan"), permissions=["change"])
 def autorenew_payment(modeladmin, request, queryset):
     """
     Automatically renew payment for the selected plans that can renew.
@@ -482,9 +476,6 @@ def autorenew_payment(modeladmin, request, queryset):
             % {"count": requested},
             messages.SUCCESS,
         )
-
-
-autorenew_payment.short_description = _("Autorenew plan")
 
 
 class UserPlanAdmin(UserLinkMixin, admin.ModelAdmin):
