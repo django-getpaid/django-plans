@@ -7,7 +7,8 @@ Sent after order was started (awaiting payment)
 
 order_completed = Signal()
 order_completed.__doc__ = """
-Sent after order was completed (payment accepted, account extended)
+Sent after order was completed (payment accepted, account extended unless
+``PLANS_ORDER_EXTENDS_ACCOUNT`` says otherwise)
 """
 
 

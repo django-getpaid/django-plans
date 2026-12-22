@@ -32,6 +32,7 @@ from swapper import load_model
 
 from plans.contrib import get_user_language, send_template_email
 from plans.enumeration import Enumeration
+from plans.importer import import_name
 from plans.signals import (
     account_activated,
     account_change_plan,
@@ -1287,51 +1288,31 @@ class AbstractOrder(BaseMixin, models.Model):
         )
 
     def get_plan_extended_from(self):
+        if self.completed is not None:
+            return self.plan_extended_from
+        if not self.extends_account():
+            return None
         return self.user.userplan.get_plan_extended_from(self.plan)
 
     def get_plan_extended_until(self):
+        if self.completed is not None:
+            return self.plan_extended_until
+        if not self.extends_account():
+            return None
         return self.user.userplan.get_plan_extended_until(self.plan, self.pricing)
 
     @transaction.atomic()
     def complete_order(self):
-        # Get locked order to ensure only one completed order is processed at a time
-        order = (
-            AbstractOrder.get_concrete_model()
-            .objects.filter(id=self.id)
-            .select_for_update()
-            .get()
-        )
+        # Lock the order to ensure only one completed order is processed at a time
+        self._lock_and_refresh(self.COMPLETION_FIELDS)
 
-        if order.completed is None:
-            # Lock the UserPlan row to serialize concurrent modifications
-            # (e.g. multiple payments for the same user processed simultaneously).
-            # Without this, concurrent transactions read stale expire/plan values,
-            # causing extensions not to stack and refunds to over-subtract.
-            # Uses filter().first() instead of get() to avoid DoesNotExist when
-            # the user has no UserPlan row (e.g. in test setups with baker).
-            locked = (
-                AbstractUserPlan.get_concrete_model()
-                .objects.select_for_update()
-                .filter(user=self.user)
-                .first()
-            )
-            if locked is not None:
-                self.user.userplan.refresh_from_db()
-            # Snapshot the UserPlan state *before* extend_account runs so
-            # return_order can rewind by the exact number of days the
-            # extension added. extend_account/reduce_account are otherwise
-            # asymmetric for plans that were expired (or had expire=None) at
-            # completion time: extend_account jumps expire forward to
-            # ``localdate() + pricing.period`` instead of
-            # ``previous_expire + pricing.period``, while reduce_account
-            # always rewinds by exactly ``pricing.period`` days.
-            self.userplan_expire_before = self.user.userplan.expire
-            self.userplan_active_before = self.user.userplan.active
-            self.userplan_plan_before = self.user.userplan.plan
-            self.plan_extended_from = self.get_plan_extended_from()
-            status = self.user.userplan.extend_account(self.plan, self.pricing)
-            self.plan_extended_until = self.user.userplan.expire
-            order.completed = self.completed = now()
+        if self.completed is None:
+            if self.extends_account():
+                status = self._extend_user_account()
+            else:
+                self._clear_user_account_extension()
+                status = True
+            self.completed = now()
             if status:
                 self.status = self.STATUS.COMPLETED
             else:
@@ -1340,57 +1321,153 @@ class AbstractOrder(BaseMixin, models.Model):
             order_completed.send(self)
             return True
         else:
+            self._lock_and_refresh(self.REFUND_FIELDS)
             return False
 
-    REFUND_SNAPSHOT_FIELDS = [
+    def extends_account(self):
+        """Whether completing this order extends its user's plan.
+
+        ``PLANS_ORDER_EXTENDS_ACCOUNT`` names a callable ``(order) -> bool``
+        for orders the buyer pays for but does not use (e.g. gift codes);
+        such an order completes and returns without touching the UserPlan.
+        """
+        extends_account = getattr(settings, "PLANS_ORDER_EXTENDS_ACCOUNT", None)
+        return extends_account is None or import_name(extends_account)(self)
+
+    def _clear_user_account_extension(self):
+        # return_order reads these to decide what to take back.
+        self.plan_extended_from = self.plan_extended_until = None
+        self.userplan_expire_before = self.userplan_active_before = None
+        self.userplan_plan_before = None
+
+    def _extend_user_account(self):
+        # Lock the UserPlan row to serialize concurrent modifications
+        # (e.g. multiple payments for the same user processed simultaneously).
+        # Without this, concurrent transactions read stale expire/plan values,
+        # causing extensions not to stack and refunds to over-subtract.
+        # Uses filter().first() instead of get() to avoid DoesNotExist when
+        # the user has no UserPlan row (e.g. in test setups with baker).
+        locked = (
+            AbstractUserPlan.get_concrete_model()
+            .objects.select_for_update()
+            .filter(user=self.user)
+            .first()
+        )
+        if locked is not None:
+            self.user.userplan.refresh_from_db()
+        # Snapshot the UserPlan state *before* extend_account runs so
+        # return_order can rewind by the exact number of days the
+        # extension added. extend_account/reduce_account are otherwise
+        # asymmetric for plans that were expired (or had expire=None) at
+        # completion time: extend_account jumps expire forward to
+        # ``localdate() + pricing.period`` instead of
+        # ``previous_expire + pricing.period``, while reduce_account
+        # always rewinds by exactly ``pricing.period`` days.
+        self.userplan_expire_before = self.user.userplan.expire
+        self.userplan_active_before = self.user.userplan.active
+        self.userplan_plan_before = self.user.userplan.plan
+        self.plan_extended_from = self.user.userplan.get_plan_extended_from(self.plan)
+        status = self.user.userplan.extend_account(self.plan, self.pricing)
+        self.plan_extended_until = self.user.userplan.expire
+        return status
+
+    EXTENSION_FIELDS = [
         "plan_extended_from",
         "plan_extended_until",
         "userplan_expire_before",
         "userplan_active_before",
         "userplan_plan_before",
     ]
+    COMPLETION_FIELDS = ["status", "completed"]
+    REFUND_FIELDS = [*COMPLETION_FIELDS, "plan", "pricing", *EXTENSION_FIELDS]
+
+    def _lock_and_refresh(self, fields):
+        """Lock the order row and re-read the fields completion or return decide on.
+
+        A stale instance then neither completes nor returns the order twice,
+        and the caller's unsaved changes to other fields survive. A refund
+        takes back the persisted plan and pricing; completion extends by
+        the caller's.
+        """
+        self.refresh_from_db(
+            fields=list(fields),
+            from_queryset=AbstractOrder.get_concrete_model()._base_manager.select_for_update(),
+        )
 
     @transaction.atomic()
     def return_order(self):
-        if self.status != self.STATUS.RETURNED:
-            if self.status == self.STATUS.COMPLETED:
-                locked = (
-                    AbstractUserPlan.get_concrete_model()
-                    .objects.select_for_update()
-                    .filter(user=self.user)
-                    .first()
-                )
-                if locked is not None:
-                    self.user.userplan.refresh_from_db()
-                # An earlier refund in the same loop (admin action) may have
-                # shifted this order's window and snapshot.
-                self.refresh_from_db(fields=self.REFUND_SNAPSHOT_FIELDS)
-                if self.pricing is not None:
-                    extended_from = self.plan_extended_from
-                    if extended_from is None and self.completed is not None:
-                        extended_from = localdate(self.completed)
-                    # Should never happen, but make sure we reduce for the same number of days as we extended.
-                    if (
-                        self.plan_extended_until is None
-                        or extended_from is None
-                        or self.plan_extended_until - extended_from
-                        != timedelta(days=self.pricing.period)
-                    ):
-                        raise ValueError(
-                            f"Invalid order state: completed={self.completed}, "
-                            f"plan_extended_from={self.plan_extended_from}, "
-                            f"plan_extended_until={self.plan_extended_until}, "
-                            f"pricing.period={self.pricing.period}"
-                        )
-                self.user.userplan.reduce_account(self.pricing, order=self)
-            elif self.status != self.STATUS.NOT_VALID:
+        if self.status == self.STATUS.RETURNED:
+            return
+        # Before any lock: complete_order locks the order, then the UserPlan.
+        self._check_returnable()
+        # UserPlan first, then the order: refunds of stacked orders write
+        # each other's rows under the UserPlan lock. The order lock also
+        # serializes refunds of a non-extending order, which reduces no
+        # UserPlan, since cancel_invoice's check alone is racy.
+        AbstractUserPlan.get_concrete_model().objects.select_for_update().filter(
+            user=self.user
+        ).first()
+        self._lock_and_refresh(self.REFUND_FIELDS)
+        if self.status == self.STATUS.RETURNED:
+            return
+        self._check_returnable()
+        if self.status == self.STATUS.COMPLETED and self._extended_user_account():
+            self._reduce_user_account()
+        self.status = self.STATUS.RETURNED
+        for invoice in self.get_invoices():
+            invoice.cancel_invoice()
+        self.save()
+
+    def _check_returnable(self):
+        if self.status not in (self.STATUS.COMPLETED, self.STATUS.NOT_VALID):
+            raise ValueError(
+                f"Cannot return order with status other than COMPLETED and NOT_VALID: {self.status}"
+            )
+
+    def _extended_user_account(self):
+        """Whether completing this order extended its user's plan.
+
+        Read from what ``_extend_user_account`` stored, so a refund takes
+        back what the completion added even if ``extends_account()`` now
+        answers differently; a partly stored extension goes to the window
+        check. Only a priced order with nothing stored (one that did not
+        extend, or a legacy one) falls back to asking it; an unpriced one
+        has nothing to take back.
+        """
+        if any(
+            self.serializable_value(field) is not None
+            for field in self.EXTENSION_FIELDS
+        ):
+            return True
+        return self.pricing is not None and self.extends_account()
+
+    def _reduce_user_account(self):
+        if self.pricing is not None:
+            extended_from = self.plan_extended_from
+            if extended_from is None and self.completed is not None:
+                extended_from = localdate(self.completed)
+            # Should never happen, but make sure we reduce for the same number of days as we extended.
+            if (
+                self.plan_extended_until is None
+                or extended_from is None
+                or self.plan_extended_until - extended_from
+                != timedelta(days=self.pricing.period)
+            ):
                 raise ValueError(
-                    f"Cannot return order with status other than COMPLETED and NOT_VALID: {self.status}"
+                    f"Invalid order state: completed={self.completed}, "
+                    f"plan_extended_from={self.plan_extended_from}, "
+                    f"plan_extended_until={self.plan_extended_until}, "
+                    f"pricing.period={self.pricing.period}"
                 )
-            self.status = self.STATUS.RETURNED
-            for invoice in self.get_invoices():
-                invoice.cancel_invoice()
-            self.save()
+        locked = (
+            AbstractUserPlan.get_concrete_model()
+            .objects.select_for_update()
+            .filter(user=self.user)
+            .first()
+        )
+        if locked is not None:
+            self.user.userplan.refresh_from_db()
+        self.user.userplan.reduce_account(self.pricing, order=self)
 
     def get_invoices_proforma(self):
         return AbstractInvoice.get_concrete_model().proforma.filter(order=self)
