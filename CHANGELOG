@@ -1,6 +1,15 @@
 django-plans changelog
 ======================
 
+Unreleased
+----------
+
+* **Fix**: refunding an order that restarted a lapsed plan while a later
+  order is stacked on it now takes back only its own period. It rewound
+  ``plan_extended_until - userplan_expire_before``, so the lapsed days
+  before it came out of the later order (two payments for a plan lapsed
+  24 days: refunding the first one left the second 7 of its 31 days).
+
 2.11.1 (2026-12-11)
 -------------------
 
