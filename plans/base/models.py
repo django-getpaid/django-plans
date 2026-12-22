@@ -1354,6 +1354,17 @@ class AbstractOrder(BaseMixin, models.Model):
     def return_order(self):
         if self.status != self.STATUS.RETURNED:
             if self.status == self.STATUS.COMPLETED:
+                locked = (
+                    AbstractUserPlan.get_concrete_model()
+                    .objects.select_for_update()
+                    .filter(user=self.user)
+                    .first()
+                )
+                if locked is not None:
+                    self.user.userplan.refresh_from_db()
+                # An earlier refund in the same loop (admin action) may have
+                # shifted this order's window and snapshot.
+                self.refresh_from_db(fields=self.REFUND_SNAPSHOT_FIELDS)
                 if self.pricing is not None:
                     extended_from = self.plan_extended_from
                     if extended_from is None and self.completed is not None:
@@ -1371,17 +1382,6 @@ class AbstractOrder(BaseMixin, models.Model):
                             f"plan_extended_until={self.plan_extended_until}, "
                             f"pricing.period={self.pricing.period}"
                         )
-                locked = (
-                    AbstractUserPlan.get_concrete_model()
-                    .objects.select_for_update()
-                    .filter(user=self.user)
-                    .first()
-                )
-                if locked is not None:
-                    self.user.userplan.refresh_from_db()
-                # An earlier refund in the same loop (admin action) may have
-                # shifted this order's window and snapshot.
-                self.refresh_from_db(fields=self.REFUND_SNAPSHOT_FIELDS)
                 self.user.userplan.reduce_account(self.pricing, order=self)
             elif self.status != self.STATUS.NOT_VALID:
                 raise ValueError(

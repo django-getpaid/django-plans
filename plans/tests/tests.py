@@ -2068,6 +2068,30 @@ class OrderTestCase(TestCase):
         u.userplan.refresh_from_db()
         self.assertEqual(u.userplan.expire, localdate() + timedelta(days=60))
 
+    def test_return_order_validates_the_window_it_refunds(self):
+        u = User.objects.get(username="test1")
+        plan_pricing = PlanPricing.objects.get(plan=u.userplan.plan, pricing__period=30)
+        u.userplan.expire = localdate() + timedelta(days=10)
+        u.userplan.save()
+        order = Order.objects.create(
+            user=u,
+            pricing=plan_pricing.pricing,
+            amount=100,
+            plan=plan_pricing.plan,
+            status=Order.STATUS.NEW,
+        )
+        order.complete_order()
+        stale = Order.objects.get(pk=order.pk)
+        Order.objects.filter(pk=order.pk).update(
+            plan_extended_until=order.plan_extended_until + timedelta(days=30)
+        )
+
+        with self.assertRaisesMessage(ValueError, "Invalid order state"):
+            stale.return_order()
+
+        u.userplan.refresh_from_db()
+        self.assertEqual(u.userplan.expire, localdate() + timedelta(days=40))
+
     def test_return_order_last_order_leaves_earlier_windows_alone(self):
         """Refunding the newest order must not touch earlier orders'
         windows - only orders stacked *after* the returned one shift."""
