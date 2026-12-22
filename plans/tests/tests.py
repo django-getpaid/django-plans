@@ -1426,7 +1426,9 @@ class OrderTestCase(TestCase):
 
         self.assertEqual(order.status, Order.STATUS.RETURNED)
         self.assertEqual(u.userplan.plan, plan_pricing_then.plan)
-        self.assertEqual(u.userplan.expire, localdate() + timedelta(days=50 + 365))
+        # order_then started on its own completion day (another plan), not
+        # on top of the returned order, so it keeps all of its 365 days.
+        self.assertEqual(u.userplan.expire, localdate() + timedelta(days=80 + 365))
 
     def test_return_order_completed_then_free_plan(self):
         u = User.objects.get(username="test1")
@@ -2013,6 +2015,74 @@ class OrderTestCase(TestCase):
         self.assertEqual(u.userplan.expire, lapsed)
         self.assertFalse(u.userplan.active)
 
+    def test_return_order_fresh_start_paid_twice_bulk_refund_restores_lapse(self):
+        """The admin action returns orders loaded from one queryset: the
+        second one must not refund with the snapshot from before the first
+        refund shifted it."""
+        u = User.objects.get(username="test1")
+        plan_pricing = PlanPricing.objects.get(plan=u.userplan.plan, pricing__period=30)
+        lapsed = localdate() - timedelta(days=24)
+        u.userplan.expire = lapsed
+        u.userplan.active = False
+        u.userplan.save()
+        for _ in range(2):
+            Order.objects.create(
+                user=u,
+                pricing=plan_pricing.pricing,
+                amount=100,
+                plan=plan_pricing.plan,
+                status=Order.STATUS.NEW,
+            ).complete_order()
+
+        for order in list(
+            Order.objects.filter(user=u, status=Order.STATUS.COMPLETED).order_by("pk")
+        ):
+            order.return_order()
+
+        u.userplan.refresh_from_db()
+        self.assertEqual(u.userplan.expire, lapsed)
+        self.assertFalse(u.userplan.active)
+
+    def test_return_order_leaves_a_later_order_after_a_lapse_alone(self):
+        """An order bought after the returned one had lapsed did not build
+        on it: refunding the older one must not move the later one, and
+        refunding both restores the original lapse."""
+        u = User.objects.get(username="test1")
+        plan_pricing = PlanPricing.objects.get(plan=u.userplan.plan, pricing__period=30)
+        start = localdate()
+        lapsed = start - timedelta(days=24)
+        u.userplan.expire = lapsed
+        u.userplan.active = False
+        u.userplan.save()
+        first, later = [
+            Order.objects.create(
+                user=u,
+                pricing=plan_pricing.pricing,
+                amount=100,
+                plan=plan_pricing.plan,
+                status=Order.STATUS.NEW,
+            )
+            for _ in range(2)
+        ]
+        first.complete_order()
+        with freeze_time(start + timedelta(days=45)):
+            later.complete_order()
+            later_window = (later.plan_extended_from, later.plan_extended_until)
+
+            first.return_order()
+
+            u.userplan.refresh_from_db()
+            self.assertEqual(u.userplan.expire, later_window[1])
+            later.refresh_from_db()
+            self.assertEqual(
+                (later.plan_extended_from, later.plan_extended_until), later_window
+            )
+
+            later.return_order()
+
+            u.userplan.refresh_from_db()
+            self.assertEqual(u.userplan.expire, lapsed)
+
     def test_return_order_last_order_leaves_earlier_windows_alone(self):
         """Refunding the newest order must not touch earlier orders'
         windows - only orders stacked *after* the returned one shift."""
@@ -2051,10 +2121,9 @@ class OrderTestCase(TestCase):
 
     def test_return_order_corrupt_snapshot_never_shifts_later_orders_forward(self):
         """A corrupt snapshot (``userplan_expire_before`` recorded *after*
-        the order's own ``plan_extended_until``) must not shift later
-        orders forward into days that were never bought. With a later order
-        stacked on it the refund rewinds by pricing.period, so the snapshot
-        is not used and the later order slides back by that."""
+        the order's own ``plan_extended_until``) would make the later order
+        start after its own start without the returned one; the later
+        order must not move at all then, never forward."""
         u = User.objects.get(username="test1")
         plan_pricing = PlanPricing.objects.get(plan=u.userplan.plan, pricing__period=30)
         u.userplan.expire = localdate() + timedelta(days=10)
@@ -2090,12 +2159,8 @@ class OrderTestCase(TestCase):
         order_first.return_order()
 
         order_then.refresh_from_db()
-        self.assertEqual(
-            order_then.plan_extended_from, order_then_from - timedelta(days=30)
-        )
-        self.assertEqual(
-            order_then.plan_extended_until, order_then_until - timedelta(days=30)
-        )
+        self.assertEqual(order_then.plan_extended_from, order_then_from)
+        self.assertEqual(order_then.plan_extended_until, order_then_until)
 
     def test_return_order_isolated_none_before_restores_none(self):
         """Single order extending out of expire=None: refund must
