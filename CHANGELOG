@@ -25,10 +25,10 @@ Unreleased
   orders completed before those fields existed).
 * **Fixed**: ``complete_order`` and ``return_order`` re-read the order's
   ``status`` and ``completed`` under the order lock (a refund also its
-  ``plan``, ``pricing`` and stored extension), so a stale instance can no
-  longer reopen a completed order by a later ``save()`` and have it extend
-  the plan twice, nor refund it by stale pricing. Unsaved changes to other
-  fields are kept.
+  ``user``, ``plan``, ``pricing`` and stored extension), so a stale instance
+  can no longer reopen a completed order by a later ``save()`` and have it
+  extend the plan twice, nor refund it by stale pricing or owner. Unsaved
+  changes to other fields are kept.
   (`#276 <https://github.com/django-getpaid/django-plans/pull/276>`_)
 
 2.11.1 (2026-12-11)

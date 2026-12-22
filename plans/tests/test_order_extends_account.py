@@ -125,6 +125,41 @@ class OrderExtendsAccountTests(TestCase):
         self.user_plan.refresh_from_db()
         self.assertEqual(self.user_plan.expire, localdate() + timedelta(days=10))
 
+    def test_stale_instance_of_reassigned_order_is_not_refunded(self):
+        other = User.objects.create(username="other")
+        order = self.create_order("")
+        order.complete_order()
+        stale = Order.objects.get(pk=order.pk)
+        order.user = other
+        order.save()
+
+        with self.assertRaisesMessage(ValueError, "reassigned"):
+            stale.return_order()
+
+        order.refresh_from_db()
+        self.assertEqual(order.status, Order.STATUS.COMPLETED)
+        self.assertEqual(order.user, other)
+        self.user_plan.refresh_from_db()
+        self.assertEqual(
+            self.user_plan.expire,
+            localdate() + timedelta(days=10 + self.plan_pricing.pricing.period),
+        )
+
+    def test_stale_instance_refunds_by_the_persisted_classification(self):
+        order = self.create_order("")
+        stale = Order.objects.get(pk=order.pk)
+        order.flat_name = "Gift"
+        order.save()
+        order.complete_order()
+        stale.complete_order()
+
+        stale.return_order()
+
+        order.refresh_from_db()
+        self.assertEqual(order.status, Order.STATUS.RETURNED)
+        self.user_plan.refresh_from_db()
+        self.assertEqual(self.user_plan.expire, localdate() + timedelta(days=10))
+
     def test_return_keeps_callers_unsaved_changes(self):
         order = self.create_order("")
         order.complete_order()

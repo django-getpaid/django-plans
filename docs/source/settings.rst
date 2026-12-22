@@ -269,8 +269,10 @@ dates it stored, none for an order that did not extend.
 The callable gets the instance being completed, with the caller's unsaved
 changes. Under the order lock, ``complete_order`` re-reads only ``status`` and
 ``completed`` from the database; ``return_order`` (and ``complete_order`` of an
-order completed meanwhile) also re-reads ``plan``, ``pricing`` and the stored
-extension.
+order completed meanwhile) also re-reads ``user``, ``plan``, ``pricing`` and the
+stored extension, and asks the callable about the persisted order. A refund
+of an order reassigned to another user since it was loaded raises
+``ValueError``.
 
 Example::
 
