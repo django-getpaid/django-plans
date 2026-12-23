@@ -25,6 +25,16 @@ def get_active_plans():
     )
 
 
+_CLAIM_PINNED_FIELDS = (
+    "last_renewal_attempt",
+    "payment_provider",
+    "token",
+    "pricing_id",
+    "amount",
+    "currency",
+)
+
+
 def _claim_renewal_attempt(recurring):
     """Atomically claim one renewal attempt against concurrent task runs.
 
@@ -39,6 +49,10 @@ def _claim_renewal_attempt(recurring):
     throttled run charges its accounts one by one long after it loaded them,
     and a member who renewed meanwhile (paid by hand, a held payment cleared)
     or whose renewal was disarmed must not be charged from that selection.
+    Neither may one who switched the payment method or the renewal terms:
+    receivers charge the selected provider, token and amount and save the
+    selected instance back over the member's change. Such an account is
+    skipped and charged on the next run, from its current terms.
     """
     model = type(recurring)
     user_plan_model = model._meta.get_field("user_plan").related_model
@@ -56,11 +70,10 @@ def _claim_renewal_attempt(recurring):
         renewal_triggered_by=AbstractRecurringUserPlan.RENEWAL_TRIGGERED_BY.TASK,
         token_verified=True,
     )
-    if recurring.last_renewal_attempt is None:
-        unchanged = unchanged.filter(last_renewal_attempt__isnull=True)
-    else:
+    for field in _CLAIM_PINNED_FIELDS:
+        value = getattr(recurring, field)
         unchanged = unchanged.filter(
-            last_renewal_attempt=recurring.last_renewal_attempt
+            **({f"{field}__isnull": True} if value is None else {field: value})
         )
     claimed_at = timezone.now()
     claimed = bool(unchanged.update(last_renewal_attempt=claimed_at))
