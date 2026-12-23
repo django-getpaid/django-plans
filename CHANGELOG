@@ -1,8 +1,8 @@
 django-plans changelog
 ======================
 
-Unreleased
-----------
+2.12.0 (2026-12-23)
+-------------------
 
 * **Security**: admin actions now need a permission beyond viewing the list.
   Every staff user who could see the orders, invoices, user plans or plans
