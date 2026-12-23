@@ -6,7 +6,7 @@ import warnings
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.mail import mail_admins
-from django.db.models import F, Q
+from django.db.models import Exists, F, OuterRef, Q
 from django.utils import timezone
 
 from .base.models import AbstractRecurringUserPlan
@@ -41,11 +41,20 @@ def _claim_renewal_attempt(recurring):
     or whose renewal was disarmed must not be charged from that selection.
     """
     model = type(recurring)
+    user_plan_model = model._meta.get_field("user_plan").related_model
+    # Exists, not a ``user_plan__expire`` join: a join turns the UPDATE into
+    # ``WHERE id IN (SELECT ...)``, which PostgreSQL does not re-check after a
+    # lock wait, so two overlapping claims could both win.
+    same_expire = Exists(
+        user_plan_model.objects.filter(
+            pk=OuterRef("user_plan_id"), expire=recurring.user_plan.expire
+        )
+    )
     unchanged = model.objects.filter(
+        same_expire,
         pk=recurring.pk,
         renewal_triggered_by=AbstractRecurringUserPlan.RENEWAL_TRIGGERED_BY.TASK,
         token_verified=True,
-        user_plan__expire=recurring.user_plan.expire,
     )
     if recurring.last_renewal_attempt is None:
         unchanged = unchanged.filter(last_renewal_attempt__isnull=True)
