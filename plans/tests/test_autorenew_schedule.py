@@ -1,16 +1,20 @@
 import datetime
+import threading
+import time
 from decimal import Decimal
+from unittest import skipUnless
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
-from django.test import TestCase, override_settings
+from django.db import connection, transaction
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from freezegun import freeze_time
 from model_bakery import baker
 
 from plans.models import AbstractRecurringUserPlan, RecurringUserPlan, UserPlan
 from plans.signals import account_automatic_renewal
-from plans.tasks import autorenew_account
+from plans.tasks import _claim_renewal_attempt, autorenew_account
 
 User = get_user_model()
 
@@ -563,3 +567,65 @@ class AutorenewStaleSelectionTests(ArmedAccountMixin, TestCase):
 
         self.assertEqual(signals, [self.user])
         self.assertEqual(attempted, [self.user])
+
+
+@skipUnless(
+    connection.vendor == "postgresql", "needs row locks between two connections"
+)
+class AutorenewClaimRaceTests(ArmedAccountMixin, TransactionTestCase):
+    def _wait_for_a_lock_wait(self):
+        # Without contention the test would pass with the broken claim too.
+        deadline = time.monotonic() + 10
+        with connection.cursor() as cursor:
+            while time.monotonic() < deadline:
+                cursor.execute(
+                    "SELECT count(*) FROM pg_stat_activity"
+                    " WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                )
+                if cursor.fetchone()[0]:
+                    return
+                time.sleep(0.05)
+        self.fail("the second claim never waited on the first one's row lock")
+
+    def test_overlapping_claims_charge_once(self):
+        # The task and a "Pay now" view claim the same account at once: the
+        # second claim waits on the first one's row lock and must then see the
+        # recorded attempt. A ``user_plan__expire`` join compiled the claim as
+        # ``WHERE id IN (SELECT ...)``, which PostgreSQL does not re-check
+        # after the wait, so both claims won and both charged.
+        selections = [
+            RecurringUserPlan.objects.select_related("user_plan").get(
+                pk=self.user_plan.recurring.pk
+            )
+            for _ in range(2)
+        ]
+        first_claimed = threading.Event()
+        release_first = threading.Event()
+        claimed = {}
+
+        def claim_and_hold():
+            with transaction.atomic():
+                claimed["first"] = _claim_renewal_attempt(selections[0])
+                first_claimed.set()
+                release_first.wait(10)
+            connection.close()
+
+        def claim_second():
+            first_claimed.wait(10)
+            claimed["second"] = _claim_renewal_attempt(selections[1])
+            connection.close()
+
+        threads = [
+            threading.Thread(target=claim_and_hold),
+            threading.Thread(target=claim_second),
+        ]
+        for thread in threads:
+            thread.start()
+        first_claimed.wait(10)
+        self._wait_for_a_lock_wait()
+        self.assertNotIn("second", claimed)
+        release_first.set()
+        for thread in threads:
+            thread.join(10)
+
+        self.assertEqual(claimed, {"first": True, "second": False})
