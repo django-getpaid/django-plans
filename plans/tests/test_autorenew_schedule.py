@@ -1,15 +1,20 @@
 import datetime
+import threading
+import time
 from decimal import Decimal
+from unittest import skipUnless
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
-from django.test import TestCase, override_settings
+from django.db import connection, transaction
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from freezegun import freeze_time
 from model_bakery import baker
 
-from plans.models import AbstractRecurringUserPlan, RecurringUserPlan
+from plans.models import AbstractRecurringUserPlan, RecurringUserPlan, UserPlan
 from plans.signals import account_automatic_renewal
-from plans.tasks import autorenew_account
+from plans.tasks import _claim_renewal_attempt, autorenew_account
 
 User = get_user_model()
 
@@ -351,15 +356,8 @@ class AutorenewSlotBookkeepingTests(TestCase):
         self.assertEqual(attempts, [1, 0, 0, 0])
 
 
-class AutorenewConcurrentClaimTests(TestCase):
-    """Overlapping task runs must charge each account at most once.
-
-    Two runs can both select the same account before either records its
-    attempt; whichever writes first must win and the other must skip. The
-    claim is a compare-and-swap on ``last_renewal_attempt``: it only
-    records the attempt if the field still holds the value the run selected,
-    which is atomic on every backend as a single conditional UPDATE.
-    """
+class ArmedAccountMixin:
+    """A paid plan due for renewal, its recurring armed for the task."""
 
     def setUp(self):
         self.user = baker.make(User, username="claimed", email="claimed@example.com")
@@ -381,6 +379,17 @@ class AutorenewConcurrentClaimTests(TestCase):
             amount=Decimal(10),
             currency="USD",
         )
+
+
+class AutorenewConcurrentClaimTests(ArmedAccountMixin, TestCase):
+    """Overlapping task runs must charge each account at most once.
+
+    Two runs can both select the same account before either records its
+    attempt; whichever writes first must win and the other must skip. The
+    claim is a compare-and-swap on ``last_renewal_attempt``: it only
+    records the attempt if the field still holds the value the run selected,
+    which is atomic on every backend as a single conditional UPDATE.
+    """
 
     def _snapshot(self):
         # A concurrent run's view of the row: read independently, as its
@@ -479,3 +488,144 @@ class AutorenewConcurrentClaimTests(TestCase):
 
         self.assertEqual(signals, [])
         self.assertEqual(attempted, [])
+
+
+@override_settings(PLANS_AUTORENEW_SCHEDULE=[datetime.timedelta(days=1)])
+@freeze_time("2026-08-05 12:00:00")
+class AutorenewStaleSelectionTests(ArmedAccountMixin, TestCase):
+    """A throttled run charges accounts it selected before the run started.
+
+    The run loads every due account first and then signals them one by one.
+    A member who renewed meanwhile (paid by hand, a held payment cleared) or
+    cancelled the renewal must not be charged from the old selection.
+    """
+
+    def _run_while(self, change):
+        signals = []
+
+        def receiver(sender, user, **kwargs):
+            signals.append(user)
+
+        account_automatic_renewal.connect(receiver)
+        self.addCleanup(account_automatic_renewal.disconnect, receiver)
+        with patch("plans.tasks.time.sleep", side_effect=lambda _: change()):
+            attempted = autorenew_account(throttle_seconds=1)
+        return signals, attempted
+
+    def test_account_renewed_meanwhile_is_not_charged(self):
+        def renew():
+            UserPlan.objects.filter(pk=self.user_plan.pk).update(
+                expire=datetime.date(2026, 9, 5)
+            )
+
+        signals, attempted = self._run_while(renew)
+
+        self.assertEqual(signals, [])
+        self.assertEqual(attempted, [])
+
+    def test_renewal_cancelled_meanwhile_is_not_charged(self):
+        def cancel():
+            RecurringUserPlan.objects.filter(pk=self.user_plan.recurring.pk).update(
+                token_verified=False
+            )
+
+        signals, attempted = self._run_while(cancel)
+
+        self.assertEqual(signals, [])
+        self.assertEqual(attempted, [])
+
+    def test_skipped_account_does_not_delay_the_next_one(self):
+        # A run that loses its accounts to an overlapping run must not sleep
+        # through them: with --throttle=1, 3600 skipped accounts took an hour.
+        other = baker.make(User, username="other", email="other@example.com")
+        other_plan = baker.make(
+            "UserPlan", user=other, plan=self.plan, expire=self.user_plan.expire
+        )
+        baker.make(
+            RecurringUserPlan,
+            user_plan=other_plan,
+            renewal_triggered_by=AbstractRecurringUserPlan.RENEWAL_TRIGGERED_BY.TASK,
+            token_verified=True,
+            pricing=self.pricing,
+            amount=Decimal(10),
+            currency="USD",
+        )
+
+        def renew_both():
+            UserPlan.objects.update(expire=datetime.date(2026, 9, 5))
+
+        with patch(
+            "plans.tasks.time.sleep", side_effect=lambda _: renew_both()
+        ) as sleep:
+            attempted = autorenew_account(throttle_seconds=1)
+
+        self.assertEqual(attempted, [])
+        self.assertEqual(sleep.call_count, 1)
+
+    def test_account_still_due_is_charged(self):
+        signals, attempted = self._run_while(lambda: None)
+
+        self.assertEqual(signals, [self.user])
+        self.assertEqual(attempted, [self.user])
+
+
+@skipUnless(
+    connection.vendor == "postgresql", "needs row locks between two connections"
+)
+class AutorenewClaimRaceTests(ArmedAccountMixin, TransactionTestCase):
+    def _wait_for_a_lock_wait(self):
+        # Without contention the test would pass with the broken claim too.
+        deadline = time.monotonic() + 10
+        with connection.cursor() as cursor:
+            while time.monotonic() < deadline:
+                cursor.execute(
+                    "SELECT count(*) FROM pg_stat_activity"
+                    " WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                )
+                if cursor.fetchone()[0]:
+                    return
+                time.sleep(0.05)
+        self.fail("the second claim never waited on the first one's row lock")
+
+    def test_overlapping_claims_charge_once(self):
+        # The task and a "Pay now" view claim the same account at once: the
+        # second claim waits on the first one's row lock and must then see the
+        # recorded attempt. A ``user_plan__expire`` join compiled the claim as
+        # ``WHERE id IN (SELECT ...)``, which PostgreSQL does not re-check
+        # after the wait, so both claims won and both charged.
+        selections = [
+            RecurringUserPlan.objects.select_related("user_plan").get(
+                pk=self.user_plan.recurring.pk
+            )
+            for _ in range(2)
+        ]
+        first_claimed = threading.Event()
+        release_first = threading.Event()
+        claimed = {}
+
+        def claim_and_hold():
+            with transaction.atomic():
+                claimed["first"] = _claim_renewal_attempt(selections[0])
+                first_claimed.set()
+                release_first.wait(10)
+            connection.close()
+
+        def claim_second():
+            first_claimed.wait(10)
+            claimed["second"] = _claim_renewal_attempt(selections[1])
+            connection.close()
+
+        threads = [
+            threading.Thread(target=claim_and_hold),
+            threading.Thread(target=claim_second),
+        ]
+        for thread in threads:
+            thread.start()
+        first_claimed.wait(10)
+        self._wait_for_a_lock_wait()
+        self.assertNotIn("second", claimed)
+        release_first.set()
+        for thread in threads:
+            thread.join(10)
+
+        self.assertEqual(claimed, {"first": True, "second": False})
