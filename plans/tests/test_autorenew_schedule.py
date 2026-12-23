@@ -3,14 +3,16 @@ from decimal import Decimal
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
+from django.db import connection
 from django.test import TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from freezegun import freeze_time
 from model_bakery import baker
 
 from plans.models import AbstractRecurringUserPlan, RecurringUserPlan, UserPlan
 from plans.signals import account_automatic_renewal
-from plans.tasks import autorenew_account
+from plans.tasks import _claim_renewal_attempt, autorenew_account
 
 User = get_user_model()
 
@@ -535,3 +537,22 @@ class AutorenewStaleSelectionTests(ArmedAccountMixin, TestCase):
 
         self.assertEqual(signals, [self.user])
         self.assertEqual(attempted, [self.user])
+
+    def test_claim_is_one_single_table_update(self):
+        # A join moves the compare-and-swap into ``WHERE id IN (SELECT ...)``;
+        # PostgreSQL re-checks only the outer WHERE after a lock wait, so two
+        # overlapping claims could both win.
+        recurring = RecurringUserPlan.objects.select_related("user_plan").get(
+            pk=self.user_plan.recurring.pk
+        )
+
+        with CaptureQueriesContext(connection) as queries:
+            self.assertTrue(_claim_renewal_attempt(recurring))
+
+        updates = [q["sql"] for q in queries if q["sql"].startswith("UPDATE")]
+        self.assertEqual(len(updates), 1)
+        qn = connection.ops.quote_name
+        compared = (
+            f"{qn(RecurringUserPlan._meta.db_table)}.{qn('last_renewal_attempt')}"
+        )
+        self.assertIn(compared, updates[0])
