@@ -21,6 +21,23 @@ django-plans changelog
   refunding it too restores the original date; ``return_order`` reloads the
   order's window and snapshot under the lock, so the admin action refunding
   several orders sees the shifts of the earlier ones.
+* **Added**: ``PLANS_ORDER_EXTENDS_ACCOUNT`` names a callable deciding whether
+  completing an order extends its user's plan (default: every order does).
+  Orders that do not extend, e.g. gift codes, complete and return without
+  touching the UserPlan and show no plan validity dates. A refund follows
+  what the completion stored on the order, not the callable's current
+  answer.
+* **Changed**: ``Order.get_plan_extended_from/until`` return the stored
+  ``plan_extended_from/until`` for a completed order instead of recomputing
+  them from the current UserPlan (``order_detail_table.html`` shows "-" for
+  orders completed before those fields existed).
+* **Fixed**: ``complete_order`` and ``return_order`` re-read the order's
+  ``status`` and ``completed`` under the order lock (a refund also its
+  ``user``, ``plan``, ``pricing`` and stored extension), so a stale instance
+  can no longer reopen a completed order by a later ``save()`` and have it
+  extend the plan twice, nor refund it by stale pricing or owner. Unsaved
+  changes to other fields are kept.
+  (`#276 <https://github.com/django-getpaid/django-plans/pull/276>`_)
 
 2.11.1 (2026-12-11)
 -------------------
