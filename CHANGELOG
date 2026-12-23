@@ -11,6 +11,14 @@ Unreleased
   or whose held payment cleared meanwhile was charged a second period. The
   claim now also requires the selected ``expire``, ``token_verified`` and a
   task-triggered renewal, and the throttle sleeps before the claim.
+* **Fix**: ``autorenew_account`` no longer charges an account by a payment
+  method or renewal terms the member changed after the run selected it.
+  Renewal receivers charged the selected provider, token and amount, and
+  ``create_renew_order`` saved the selected instance back over the change
+  (a switch to another provider or a longer billing period was undone). The
+  claim now also requires the selected ``payment_provider``, ``token``,
+  ``pricing``, ``amount`` and ``currency``; a changed account is charged on
+  the next run.
 
 2.11.1 (2026-12-11)
 -------------------
