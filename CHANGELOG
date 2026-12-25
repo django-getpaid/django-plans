@@ -1,6 +1,17 @@
 django-plans changelog
 ======================
 
+Unreleased
+----------
+
+* **Fix**: the proforma of an automatic renewal now carries the tax rate the
+  renewal order is charged with. ``create_renew_order`` saved the order with
+  the rate stored on the ``RecurringUserPlan`` and recalculated it only
+  afterwards, so the proforma created on insert kept the stale rate: after a
+  VAT rate change (Romania 19 → 21 % in 2025) the first renewal of every
+  subscription got a proforma with the old rate and a total different from
+  the charged amount.
+
 2.12.0 (2026-12-23)
 -------------------
 
