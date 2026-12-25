@@ -3085,6 +3085,23 @@ class RecurringPlansTestCase(TestCase):
             order = rup.create_renew_order()
         self.assertEqual(order.tax, 11)
 
+    def test_create_new_order_proforma_has_current_tax(self):
+        """The proforma of a renewal carries the recalculated tax, not the stored one.
+
+        After a VAT rate change the stored rate is stale until the first renewal."""
+        rup = baker.make(
+            "RecurringUserPlan",
+            user_plan__user__billinginfo__country="CZ",
+            amount=10,
+            tax=19,
+            currency="EUR",
+        )
+        order = rup.create_renew_order()
+        proforma = order.invoice_set.get(type=Invoice.INVOICE_TYPES["PROFORMA"])
+        self.assertEqual(order.tax, 21)
+        self.assertEqual(proforma.tax, 21)
+        self.assertEqual(proforma.total, order.total())
+
     def test_has_automatic_renewal(self):
         rup = baker.make("RecurringUserPlan")
 

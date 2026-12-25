@@ -913,7 +913,8 @@ class AbstractRecurringUserPlan(BaseMixin, models.Model):
         Create order for plan renewal
         """
         userplan = self.user_plan
-        order = AbstractOrder.get_concrete_model().objects.create(
+        # Recalculated before the first save: the proforma is created on insert.
+        order = AbstractOrder.get_concrete_model()(
             user=userplan.user,
             plan=userplan.plan,
             pricing=userplan.recurring.pricing,
