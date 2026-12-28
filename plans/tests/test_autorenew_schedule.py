@@ -592,6 +592,31 @@ class AutorenewStaleSelectionTests(ArmedAccountMixin, TestCase):
         self.assertEqual(signals, [])
         self.assertEqual(attempted, [])
 
+    def _assert_change_is_not_charged(self, **changes):
+        recurring = RecurringUserPlan.objects.filter(pk=self.user_plan.recurring.pk)
+        recurring.update(payment_provider="card", token="token-selected")
+
+        signals, attempted = self._run_while(lambda: recurring.update(**changes))
+
+        self.assertEqual(signals, [])
+        self.assertEqual(attempted, [])
+        self.assertIsNone(recurring.get().last_renewal_attempt)
+
+    def test_payment_provider_changed_meanwhile_is_not_charged(self):
+        self._assert_change_is_not_charged(payment_provider="credits")
+
+    def test_token_replaced_meanwhile_is_not_charged(self):
+        self._assert_change_is_not_charged(token="token-replaced")
+
+    def test_pricing_changed_meanwhile_is_not_charged(self):
+        self._assert_change_is_not_charged(pricing=baker.make("Pricing", period=365))
+
+    def test_amount_changed_meanwhile_is_not_charged(self):
+        self._assert_change_is_not_charged(amount=Decimal(12))
+
+    def test_currency_changed_meanwhile_is_not_charged(self):
+        self._assert_change_is_not_charged(currency="EUR")
+
     def test_account_still_due_is_charged(self):
         signals, attempted = self._run_while(lambda: None)
 
