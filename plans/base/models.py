@@ -1322,6 +1322,7 @@ class AbstractOrder(BaseMixin, models.Model):
             order_completed.send(self)
             return True
         else:
+            self._check_owner_unchanged()
             self._lock_and_refresh(self.REFUND_FIELDS)
             return False
 
@@ -1428,7 +1429,28 @@ class AbstractOrder(BaseMixin, models.Model):
         self.status = self.STATUS.RETURNED
         for invoice in self.get_invoices():
             invoice.cancel_invoice()
-        self.save()
+        # Saving every field would write a stale copy's amount, tax or
+        # flat_name over the persisted ones.
+        self.save(update_fields=["status", "updated_at"])
+
+    def _check_owner_unchanged(self):
+        """Refuse a copy of an order reassigned to another user meanwhile.
+
+        Called under the order lock, before ``_lock_and_refresh`` replaces
+        the copy's owner: a duplicate completion would otherwise hand the
+        copy the new owner, and its refund would then pass the reassignment
+        check in ``return_order``.
+        """
+        persisted_user_id = (
+            type(self)
+            ._base_manager.filter(pk=self.pk)
+            .values_list("user_id", flat=True)
+            .get()
+        )
+        if self._meta.get_field("user").to_python(self.user_id) != persisted_user_id:
+            raise ValueError(
+                f"Order {self.pk} was reassigned to user {persisted_user_id} meanwhile; reload it"
+            )
 
     def _check_returnable(self):
         if self.status not in (self.STATUS.COMPLETED, self.STATUS.NOT_VALID):

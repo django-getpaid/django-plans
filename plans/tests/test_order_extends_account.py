@@ -145,6 +145,26 @@ class OrderExtendsAccountTests(TestCase):
             localdate() + timedelta(days=10 + self.plan_pricing.pricing.period),
         )
 
+    def test_duplicate_completion_of_reassigned_order_keeps_the_guard(self):
+        other = User.objects.create(username="other")
+        other.userplan.expire = localdate() + timedelta(days=10)
+        other.userplan.save()
+        order = self.create_order("")
+        order.complete_order()
+        stale = Order.objects.get(pk=order.pk)
+        order.user = other
+        order.save()
+
+        with self.assertRaisesMessage(ValueError, "reassigned"):
+            stale.complete_order()
+        with self.assertRaisesMessage(ValueError, "reassigned"):
+            stale.return_order()
+
+        order.refresh_from_db()
+        self.assertEqual(order.status, Order.STATUS.COMPLETED)
+        other.userplan.refresh_from_db()
+        self.assertEqual(other.userplan.expire, localdate() + timedelta(days=10))
+
     def test_stale_instance_refunds_by_the_persisted_classification(self):
         order = self.create_order("")
         stale = Order.objects.get(pk=order.pk)
@@ -157,6 +177,7 @@ class OrderExtendsAccountTests(TestCase):
 
         order.refresh_from_db()
         self.assertEqual(order.status, Order.STATUS.RETURNED)
+        self.assertEqual(order.flat_name, "Gift")
         self.user_plan.refresh_from_db()
         self.assertEqual(self.user_plan.expire, localdate() + timedelta(days=10))
 
@@ -186,17 +207,18 @@ class OrderExtendsAccountTests(TestCase):
         self.user_plan.refresh_from_db()
         self.assertEqual(self.user_plan.expire, localdate() + timedelta(days=10))
 
-    def test_return_keeps_callers_unsaved_changes(self):
+    def test_stale_instance_return_keeps_the_persisted_amount_and_tax(self):
         order = self.create_order("")
-        order.complete_order()
         stale = Order.objects.get(pk=order.pk)
-        stale.flat_name = "Renamed"
+        order.complete_order()
+        Order.objects.filter(pk=order.pk).update(amount=200, tax=21)
+        stale.complete_order()
 
         stale.return_order()
 
         order.refresh_from_db()
         self.assertEqual(order.status, Order.STATUS.RETURNED)
-        self.assertEqual(order.flat_name, "Renamed")
+        self.assertEqual((order.amount, order.tax), (200, 21))
         self.user_plan.refresh_from_db()
         self.assertEqual(self.user_plan.expire, localdate() + timedelta(days=10))
 
